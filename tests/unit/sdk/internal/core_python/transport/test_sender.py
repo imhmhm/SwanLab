@@ -8,7 +8,7 @@ from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnType
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import MediaItem, MediaRecord, MediaValue
 from swanlab.proto.swanlab.record.v1.record_pb2 import Record
-from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord
+from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord, SaveType
 from swanlab.sdk.internal.core_python.context import CoreConfig, CoreContext
 from swanlab.sdk.internal.core_python.transport.sender import HttpRecordSender
 from swanlab.sdk.internal.core_python.transport.tracker import UploadTracker
@@ -71,8 +71,12 @@ def _make_sender(
     return HttpRecordSender(ctx=ctx)
 
 
-def _make_save_record(source: Path, name: str = "checkpoints/model.txt") -> Record:
-    return Record(save=SaveRecord(name=name, source_path=str(source), target_path=str(source)))
+def _make_save_record(
+    source: Path,
+    name: str = "checkpoints/model.txt",
+    save_type: SaveType = SaveType.SAVE_TYPE_CUSTOM,
+) -> Record:
+    return Record(save=SaveRecord(name=name, source_path=str(source), target_path=str(source), type=save_type))
 
 
 def _make_media_record(filename: str, media_type=ColumnType.COLUMN_TYPE_IMAGE) -> Record:
@@ -185,6 +189,78 @@ def test_upload_save_splits_pending_files_by_save_batch(tmp_path: Path):
     assert mock_complete.call_count == 3
     assert [len(call.kwargs["files"]) for call in mock_prepare.call_args_list] == [2, 2, 1]
     assert [len(call.kwargs["files"]) for call in mock_complete.call_args_list] == [2, 2, 1]
+
+
+def test_upload_save_recovers_custom_file_when_source_path_unreachable(tmp_path: Path):
+    """
+    离线训练与 sync 上传挂载根不一致时，run 文件里的 source_path 指向训练机绝对路径、不可读。
+    此时应回退到当前 run 目录的 files 子目录下按 save.name 重新定位用户保存的文件。
+    """
+    sender = _make_sender(tmp_path)
+    files_dir = tmp_path / "files"
+    recovered = files_dir / "model.txt"
+    recovered.parent.mkdir(parents=True, exist_ok=True)
+    recovered.write_text("weights", encoding="utf-8")
+    # source_path 指向训练机绝对路径，当前机器上不存在
+    unreachable = Path("/nonexistent/training-mount/run/files/model.txt")
+
+    def _fake_upload(_, *, resources, tracker=None):
+        return {r["source_path"] for r in resources}
+
+    with (
+        patch(
+            "swanlab.sdk.internal.core_python.transport.sender.prepare_save_files",
+            return_value={"urls": ["https://s3.test/model"]},
+        ) as mock_prepare,
+        patch("swanlab.sdk.internal.core_python.transport.sender.complete_save_files"),
+        patch("swanlab.sdk.internal.core_python.transport.sender.client.session.create", return_value=MagicMock()),
+        patch(
+            "swanlab.sdk.internal.core_python.transport.sender.upload_saves",
+            side_effect=_fake_upload,
+        ) as mock_upload_saves,
+    ):
+        sender.upload_save([_make_save_record(unreachable, name="model.txt")])
+
+    mock_prepare.assert_called_once()
+    resource = mock_upload_saves.call_args.kwargs["resources"][0]
+    # 上传用的是回退到 files_dir 的路径，而非不可达的训练机路径
+    assert resource["source_path"] == str(recovered)
+    assert resource["size"] == recovered.stat().st_size
+
+
+def test_upload_save_recovers_internal_config_when_source_path_unreachable(tmp_path: Path):
+    """
+    内部保存（config.yaml）在训练时由 probe 写入 files 目录为真实文件；sync 时 source_path 不可读，
+    应回退到 files_dir/<basename> 定位并完成上传。
+    """
+    sender = _make_sender(tmp_path)
+    config_file = tmp_path / "files" / "config.yaml"
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text("lr: 0.1\n", encoding="utf-8")
+    unreachable = Path("/nonexistent/training-mount/run/files/config.yaml")
+
+    with (
+        patch("swanlab.sdk.internal.core_python.transport.sender.upload_config") as mock_upload_config,
+    ):
+        sender.upload_save([_make_save_record(unreachable, name="config", save_type=SaveType.SAVE_TYPE_CONFIG)])
+
+    mock_upload_config.assert_called_once()
+    assert mock_upload_config.call_args.kwargs["content"] == {"lr": 0.1}
+
+
+def test_upload_save_skips_when_both_source_and_fallback_unreachable(tmp_path: Path):
+    """source_path 与 files_dir 回退路径均不可读时，静默跳过且不触发上传。"""
+    sender = _make_sender(tmp_path)
+    unreachable = Path("/nonexistent/training-mount/run/files/missing.txt")
+
+    with (
+        patch("swanlab.sdk.internal.core_python.transport.sender.prepare_save_files") as mock_prepare,
+        patch("swanlab.sdk.internal.core_python.transport.sender.upload_saves") as mock_upload_saves,
+    ):
+        sender.upload_save([_make_save_record(unreachable, name="missing.txt")])
+
+    mock_prepare.assert_not_called()
+    mock_upload_saves.assert_not_called()
 
 
 def test_upload_save_tracks_small_file_progress_once_across_retries(tmp_path: Path):

@@ -20,7 +20,7 @@ import yaml
 from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnClass, ColumnRecord, ColumnType
 from swanlab.proto.swanlab.record.v1.record_pb2 import Record
-from swanlab.proto.swanlab.save.v1.save_pb2 import SaveType
+from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord, SaveType
 from swanlab.sdk.internal.core_python.api.save import (
     complete_multipart_save,
     complete_save_files,
@@ -256,6 +256,33 @@ class HttpRecordSender:
                     metrics.append(metric)
             upload_log(self._project_id, self._experiment_id, metrics=metrics)
 
+    def _resolve_save_source(self, save: SaveRecord) -> Optional[Path]:
+        """
+        解析 save 记录对应的本地文件路径，兼容离线训练与 sync 上传挂载根不一致的场景。
+
+        离线训练时，metadata/requirements/conda/config 等内部文件以及 swanlab.save 的文件，
+        其 ``source_path`` 以训练机的绝对路径写入 run 文件。若 sync 在另一台机器、以不同挂载根
+        读取同一 run 目录，该绝对路径将不可读，此时回退到当前 run 目录的 ``files`` 子目录下按
+        文件名重新定位：内部文件由 probe 直接写入 files 目录（真实文件，可恢复）；用户保存文件则
+        按记录的相对名（save.name）定位。
+
+        :param save: 文件保存记录
+        :return: 可读的本地文件路径；若原始路径与回退路径均不可读则返回 None
+        """
+        primary = Path(save.source_path)
+        if primary.is_file():
+            return primary
+        if save.type == SaveType.SAVE_TYPE_CUSTOM:
+            # 用户保存：训练时已软链/拷贝至 files_dir/save.name
+            fallback = self._ctx.files_dir / save.name
+        else:
+            # 内部保存（metadata/requirements/conda/config）：文件名取自 source_path 的 basename
+            fallback = self._ctx.files_dir / primary.name
+        if fallback.is_file():
+            console.debug(f"Save source path not readable, recovered from run directory: {fallback}")
+            return fallback
+        return None
+
     # ── 文件保存上传 ──
 
     def upload_save(self, records: Sequence[Record]) -> None:
@@ -273,27 +300,35 @@ class HttpRecordSender:
             # 根据约定的 type 字段区分内部保存和用户保存，内部保存直接上传内容，用户保存走后续文件上传逻辑
             if save.type == SaveType.SAVE_TYPE_CUSTOM:
                 save_records.append(record)
-            elif save.type == SaveType.SAVE_TYPE_METADATA:
+                continue
+            # 内部保存（metadata/requirements/conda/config）：解析本地文件路径后上传内容。
+            # 离线训练时 source_path 以训练机绝对路径写入 run 文件，sync 在另一台机器、挂载根
+            # 不同时会失效，_resolve_save_source 会回退到当前 run 目录的 files 子目录按文件名定位。
+            source = self._resolve_save_source(save)
+            if source is None:
+                console.warning(f"Save file not found, skipping: {save.source_path}")
+                continue
+            if save.type == SaveType.SAVE_TYPE_METADATA:
                 with safe.block(message=f"Failed to upload metadata, skipping; file kept at {save.source_path}"):
-                    with open(save.source_path, "r", encoding="utf-8") as f:
+                    with open(source, "r", encoding="utf-8") as f:
                         content = json.load(f)
                     if isinstance(content, dict):
                         upload_metadata(self._username, self._project, self._experiment_id, content=content)
             elif save.type == SaveType.SAVE_TYPE_REQUIREMENTS:
                 with safe.block(message=f"Failed to upload requirements, skipping; file kept at {save.source_path}"):
-                    with open(save.source_path, "r", encoding="utf-8") as f:
+                    with open(source, "r", encoding="utf-8") as f:
                         content = f.read()
                     if len(content) > 0:
                         upload_requirements(self._username, self._project, self._experiment_id, content=content)
             elif save.type == SaveType.SAVE_TYPE_CONDA:
                 with safe.block(message=f"Failed to upload conda, skipping; file kept at {save.source_path}"):
-                    with open(save.source_path, "r", encoding="utf-8") as f:
+                    with open(source, "r", encoding="utf-8") as f:
                         content = f.read()
                     if len(content) > 0:
                         upload_conda(self._username, self._project, self._experiment_id, content=content)
             elif save.type == SaveType.SAVE_TYPE_CONFIG:
                 with safe.block(message=f"Failed to upload config, skipping; file kept at {save.source_path}"):
-                    with open(save.source_path, "r", encoding="utf-8") as f:
+                    with open(source, "r", encoding="utf-8") as f:
                         content = yaml.safe_load(f)
                     if isinstance(content, dict):
                         upload_config(self._username, self._project, self._experiment_id, content=content)
@@ -311,8 +346,8 @@ class HttpRecordSender:
             if not record.HasField("save"):
                 continue
             save = record.save
-            source = Path(save.source_path)
-            if not source.is_file():
+            source = self._resolve_save_source(save)
+            if source is None:
                 console.warning(f"Save file not found, skipping: {save.source_path}")
                 continue
             size: Optional[int] = None
@@ -325,7 +360,8 @@ class HttpRecordSender:
                     f"Save file exceeds size limit ({size} > {config.save_size}), skipping: {save.source_path}"
                 )
                 continue
-            pending.append((save.source_path, size, save.name))
+            # 使用解析后的路径（已兼容挂载根漂移），后续 md5 计算与上传均读此路径
+            pending.append((str(source), size, save.name))
         if not pending:
             console.warning("No valid files to save.")
             return
